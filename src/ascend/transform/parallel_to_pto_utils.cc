@@ -2835,6 +2835,16 @@ LaneUse AnalyzeLaneUseImpl(const PrimExpr &expr, LaneUseContext *ctx,
       }
       return use;
     }
+    if (call->op.same_as(builtin::fma())) {
+      CheckPtoValueCall(ref);
+      LaneUse use = LaneUse::kUniform;
+      for (const PrimExpr &arg : call->args) {
+        LaneUse next = AnalyzeLaneUseImpl(arg, ctx, reason, metadata_mode);
+        if (next == LaneUse::kUnknown) return next;
+        if (next == LaneUse::kVarying) use = next;
+      }
+      return use;
+    }
     if (GetPtoUnaryOp(ref)) {
       return AnalyzeLaneUseImpl(call->args[0], ctx, reason, metadata_mode);
     }
@@ -3050,6 +3060,15 @@ const char *GetPtoUnaryOp(const Call &call) {
 }
 
 bool CheckPtoValueCall(const Call &call) {
+  if (call->op.same_as(builtin::fma())) {
+    if (call->args.size() != 3 || !call->annotations.empty() ||
+        call->dtype != DataType::Float(32))
+      throw PtoAnalysisError("tirx.fma requires three float32 operands");
+    for (const PrimExpr &arg : call->args)
+      if (arg.dtype() != call->dtype)
+        throw PtoAnalysisError("tirx.fma requires matching float32 operands");
+    return true;
+  }
   PtoBitOp bit_op = GetPtoBitOp(call);
   if (bit_op != PtoBitOp::kNone) {
     CheckPtoBitOp(call, bit_op);

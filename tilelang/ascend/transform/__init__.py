@@ -372,3 +372,8 @@ __all__ = [
     "VerifyParallelToPTO",
     "VerifyPTOCodegenLegality",
 ]
+
+
+def SnapshotPtoParallelAddresses():
+    """Snapshot immutable scalar address state in converting PTO SIMD regions."""
+    return _ffi_api.SnapshotPtoParallelAddresses()

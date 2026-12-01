@@ -49,6 +49,93 @@ namespace pto_analysis = ::tvm::tl::pto;
 
 namespace {
 
+
+// Snapshot scalar address state at the VF boundary. Scheduling materializes
+// multi-buffer counters as mutable local.var loads, while Parallel address
+// analysis requires immutable scalar coordinates. Never snapshot compute
+// operands or a scalar that the VF itself writes.
+class SnapshotPtoParallelAddresses : public StmtExprMutator {
+  class AddressSnapshots : public ExprMutator {
+  public:
+    Array<Stmt> bindings;
+    std::set<const VarNode *> written;
+    Map<Buffer, Var> snapshots;
+
+    PrimExpr VisitExpr_(const BufferLoadNode *op) final {
+      const Buffer &b = op->buffer;
+      if (b.scope() == "local.var" && b->dtype.is_int() &&
+          b->dtype.is_scalar() && b->shape.size() == 1 &&
+          is_one(b->shape[0]) && op->indices.size() == 1 &&
+          is_zero(op->indices[0]) && !op->predicate.defined() &&
+          !written.count(b->data.get())) {
+        if (auto found = snapshots.Get(b)) return found.value();
+        Var value(b->name + "_address_snapshot", b->dtype);
+        snapshots.Set(b, value);
+        bindings.push_back(Bind(value, GetRef<PrimExpr>(op)));
+        return value;
+      }
+      return ExprMutator::VisitExpr_(op);
+    }
+  };
+  class RewriteAddresses : public StmtExprMutator {
+  public:
+    AddressSnapshots addresses;
+    PrimExpr VisitExpr_(const BufferLoadNode *op) final {
+      Array<PrimExpr> indices;
+      for (const auto &i : op->indices) indices.push_back(addresses(i));
+      return BufferLoad(op->buffer, indices, op->predicate);
+    }
+    Stmt VisitStmt_(const BufferStoreNode *op) final {
+      Array<PrimExpr> indices;
+      for (const auto &i : op->indices) indices.push_back(addresses(i));
+      return BufferStore(op->buffer, VisitExpr(op->value), indices,
+                         op->predicate);
+    }
+  };
+  Stmt VisitStmt_(const SBlockNode *op) final {
+    if (op->name_hint != "SIMD_VF")
+      return StmtExprMutator::VisitStmt_(op);
+    auto scan = pto_analysis::ScanPtoRegion(op->body);
+    if (!scan.has_any_parallel || scan.has_unsupported_wrapper) return GetRef<Stmt>(op);
+    RewriteAddresses rewrite;
+    rewrite.addresses.written = volatile_storage_;
+    PostOrderVisit(op->body, [&](const ObjectRef &node) {
+      if (const auto *store = node.as<BufferStoreNode>())
+        rewrite.addresses.written.insert(store->buffer->data.get());
+      if (const auto *alloc = node.as<AllocBufferNode>())
+        rewrite.addresses.written.insert(alloc->buffer->data.get());
+      // Storage passed by address to a call may be mutated through an alias.
+      // Scalar value arguments do not expose their backing storage.
+      if (const auto *call = node.as<CallNode>()) {
+        for (const PrimExpr &arg : call->args) {
+          PostOrderVisit(arg, [&](const ObjectRef &child) {
+            if (const auto *var = child.as<VarNode>())
+              if (var->dtype.is_handle())
+                rewrite.addresses.written.insert(var);
+          });
+        }
+      }
+    });
+    Stmt body = rewrite(op->body);
+    if (rewrite.addresses.bindings.empty()) return GetRef<Stmt>(op);
+    auto block = CopyOnWrite(op);
+    block->body = body;
+    rewrite.addresses.bindings.push_back(SBlock(block));
+    return SeqStmt::Flatten(rewrite.addresses.bindings);
+  }
+  std::set<const VarNode *> volatile_storage_;
+public:
+  Stmt Run(const Stmt &body) {
+    PostOrderVisit(body, [&](const ObjectRef &node) {
+      if (const auto *alloc = node.as<AllocBufferNode>()) {
+        if (alloc->annotations.count(tirx::attr::kVolatile))
+          volatile_storage_.insert(alloc->buffer->data.get());
+      }
+    });
+    return VisitStmt(body);
+  }
+};
+
 // Collects every handle-valued Bind (a data-pointer alias) of a statement
 // tree, so a converted region can reject uses of those aliases before any
 // scope check consumes the set.
@@ -66,6 +153,15 @@ public:
     }
     for (const auto &kv : f->buffer_map) {
       defs_.insert(kv.second->data.get());
+      // Dynamic buffer metadata is bound by the packed-function ABI.
+      auto register_metadata = [&](const PrimExpr &expr) {
+        PostOrderVisit(expr, [&](const ObjectRef &node) {
+          if (const auto *var = node.as<VarNode>()) defs_.insert(var);
+        });
+      };
+      for (const PrimExpr &dim : kv.second->shape) register_metadata(dim);
+      for (const PrimExpr &stride : kv.second->strides) register_metadata(stride);
+      register_metadata(kv.second->elem_offset);
     }
     CollectVolatileAllocs(f->body);
     pto::CollectHandleBindTargets(f->body, &handle_bind_targets_);
@@ -1159,6 +1255,10 @@ private:
         }
         if (const auto *call = e.as<CallNode>()) {
           Call value_call = GetRef<Call>(call);
+          if (call->op.same_as(builtin::fma())) {
+            for (const PrimExpr &arg : call->args) check(arg);
+            return;
+          }
           if (pto_analysis::GetPtoBitOp(value_call) !=
                   pto_analysis::PtoBitOp::kNone ||
               pto_analysis::GetPtoMaskLogicOp(value_call)) {
@@ -1192,7 +1292,8 @@ private:
       if (a == pto_analysis::LaneUse::kUnknown) {
         return;
       }
-      const bool vector_op = a == pto_analysis::LaneUse::kVarying;
+      const bool vector_op = a == pto_analysis::LaneUse::kVarying ||
+          (pto_analysis::IsFloatFamily(dtype) && pto_analysis::ContainsRuntimeValue(arg));
       if (pto_analysis::IsSupportedFloat8(dtype)) {
         std::ostringstream oss;
         oss << op_name << " on "
@@ -1210,16 +1311,7 @@ private:
         }
         return;
       }
-      if (pto_analysis::IsFloatFamily(dtype) &&
-          pto_analysis::ContainsRuntimeValue(arg)) {
-        std::ostringstream oss;
-        oss << op_name << " on " << dtype
-            << " is a runtime lane-uniform float computation; it stays "
-               "scalar inside SIMD_VF (no scalar float ALU by design). "
-               "Compute it outside the SimdVF region, or wait for the "
-               "gather/scatter milestone for vector write-back";
-        parent_->Fail("dtype", oss.str());
-      }
+
     }
 
     void CheckBinaryOpType(const char *op_name, DataType dtype,
@@ -1238,7 +1330,10 @@ private:
         return;
       }
       bool vector_op = (a == pto_analysis::LaneUse::kVarying ||
-                        b == pto_analysis::LaneUse::kVarying);
+                        b == pto_analysis::LaneUse::kVarying ||
+                        (pto_analysis::IsFloatFamily(dtype) &&
+                         (pto_analysis::ContainsRuntimeValue(lhs) ||
+                          pto_analysis::ContainsRuntimeValue(rhs))));
       // FP8 arithmetic is rejected in both forms, and deliberately before the
       // generic matrix: the conversion matrix admits FP8 operands, so "not in
       // the VMI op matrix" alone would be an opaque reason. No implicit
@@ -1264,21 +1359,6 @@ private:
           parent_->Fail("dtype", oss.str());
         }
         return;
-      }
-      // Lane-uniform stays scalar by design, so a runtime-valued float
-      // computation here runs on the scalar float ALU inside SIMD_VF.
-      // Compile-time constants fold and integer scalars have no such
-      // premise, so only float-family runtime values are rejected.
-      if (pto_analysis::IsFloatFamily(dtype) &&
-          (pto_analysis::ContainsRuntimeValue(lhs) ||
-           pto_analysis::ContainsRuntimeValue(rhs))) {
-        std::ostringstream oss;
-        oss << op_name << " on " << dtype
-            << " is a runtime lane-uniform float computation; it stays "
-               "scalar inside SIMD_VF (no scalar float ALU by design). "
-               "Compute it outside the SimdVF region, or wait for the "
-               "gather/scatter milestone for vector write-back";
-        parent_->Fail("dtype", oss.str());
       }
       // Pure scalar op: base dtype legality only (int8 scalar mul is
       // fine; int24/FP64 still rejected by the base dtype rule).
@@ -1367,6 +1447,11 @@ private:
           if (!pto_analysis::IsFloatFamily(value->dtype()) &&
               !(cast && pto_analysis::IsFloatFamily(cast->value.dtype()))) {
             return true;
+          }
+          auto ctx = MakeLaneUseContext();
+          if (pto_analysis::ContainsRuntimeValue(*value) &&
+              pto_analysis::AnalyzeLaneUse(*value, &ctx, nullptr) == pto_analysis::LaneUse::kUniform) {
+            parent_->Fail("dtype", "runtime lane-uniform float arithmetic in an address is unsupported");
           }
           CheckComputeValue(*value, "address value");
           return false;
@@ -2424,6 +2509,18 @@ private:
 
 namespace transform {
 
+tvm::transform::Pass SnapshotPtoParallelAddresses() {
+  auto pass_func = [](PrimFunc f, const IRModule &, const tvm::transform::PassContext &) {
+    auto target = f->GetAttr<Target>(tvm::attr::kTarget);
+    if (!target.defined() || !TargetIsPTO(target.value())) return f;
+    auto *node = f.CopyOnWrite();
+    node->body = ::tvm::tl::SnapshotPtoParallelAddresses().Run(node->body);
+    return f;
+  };
+  return tvm::tirx::transform::CreatePrimFuncPass(pass_func, 0,
+      "tl.SnapshotPtoParallelAddresses", {});
+}
+
 tvm::transform::Pass VerifyParallelToPTO() {
   auto pass_func = [](PrimFunc f, const IRModule &m,
                       const tvm::transform::PassContext &ctx) {
@@ -2441,6 +2538,7 @@ tvm::transform::Pass VerifyParallelToPTO() {
 
 TVM_FFI_STATIC_INIT_BLOCK() {
   namespace refl = tvm::ffi::reflection;
+  refl::GlobalDef().def("tl.transform.SnapshotPtoParallelAddresses", SnapshotPtoParallelAddresses);
   refl::GlobalDef().def("tl.transform.VerifyParallelToPTO",
                         VerifyParallelToPTO);
 }

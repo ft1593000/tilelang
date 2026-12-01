@@ -477,6 +477,7 @@ def test_stride_two_reads_use_masked_gathers():
 @pytest.mark.parametrize("row_record", [True, False])
 def test_dynamic_row_scale_uses_contiguous_values_and_broadcast(row_record):
     mod = vectorized(row_scale_kernel(row_record))
-    for operation in ("vload", "vbrc", "vmul", "vstore"):
+    assert len(calls(mod, "tl.vmi.vload")) == 2
+    for operation in ("vbrc", "vmul", "vstore"):
         assert len(calls(mod, "tl.vmi." + operation)) == 1
     assert not calls(mod, "tl.vmi.vgather")

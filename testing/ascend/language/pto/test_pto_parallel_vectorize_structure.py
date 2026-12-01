@@ -929,8 +929,7 @@ def _runtime_uniform_float_kernel(n, lanes):
             T.copy(S, s_ub)
             with T.SimdVF(lanes=lanes):
                 for i in T.Parallel(n):
-                    # Both operands are runtime lane-uniform floats: this
-                    # stays scalar and must be rejected at Verify.
+                    # Uniform runtime floats must compute in VMI registers.
                     c_ub[i] = s_ub[0] / s_ub[1]
             T.copy(c_ub, C)
 
@@ -938,12 +937,10 @@ def _runtime_uniform_float_kernel(n, lanes):
 
 
 @pytest.mark.pto
-def test_verify_runtime_uniform_float_div_rejected():
-    with pytest.raises(
-        Exception,
-        match=r"runtime lane-uniform float computation.*scalar float ALU",
-    ):
-        _lower(_runtime_uniform_float_kernel(256, 128), target="pto")
+def test_runtime_uniform_float_div_vectorized():
+    source = _lower(_runtime_uniform_float_kernel(256, 128), target="pto").kernel_source
+    assert "pto.vmi.vdiv(" in source
+    assert "pto.vmi.vbrc(" in source
 
 
 def _integer_bitwise_kernel(dtype, bits, extent, uniform=False):
@@ -1104,9 +1101,8 @@ def _chunk_uniform_float_kernel(n, lanes):
                 for i in T.Parallel(n):
                     # The address is uniform within a chunk (i // 128 * 128)
                     # but the expression mentions the loop var. The
-                    # lane-use analysis classifies the load as uniform, so
-                    # the float arithmetic must be rejected even though a
-                    # syntactic loop-var check would have skipped it.
+                    # lane-use analysis classifies the load as uniform.
+                    # The data computation still needs vector registers.
                     c_ub[i] = a_ub[(i // 128) * 128] + 1.0
             T.copy(c_ub, C)
 
@@ -1114,9 +1110,7 @@ def _chunk_uniform_float_kernel(n, lanes):
 
 
 @pytest.mark.pto
-def test_chunk_uniform_float_rejected():
-    with pytest.raises(
-        Exception,
-        match=r"runtime lane-uniform float computation.*scalar float ALU",
-    ):
-        _lower(_chunk_uniform_float_kernel(256, 128), target="pto")
+def test_chunk_uniform_float_vectorized():
+    source = _lower(_chunk_uniform_float_kernel(256, 128), target="pto").kernel_source
+    assert "pto.vmi.vadd(" in source
+    assert "pto.vmi.vbrc(" in source
