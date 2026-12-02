@@ -1855,6 +1855,10 @@ private:
                             {ScalarBufferLoad(load->buffer, indices), Integer(1), Integer(1)});
         PrimExpr one = EmitBind("uniform_load",
             Call(load->dtype, VmiOp("vload"), {ptr, Integer(0)}, {{"size", Integer(1)}}), pre);
+        // A point unit consumes one value. Keeping the scalar UB load
+        // in a one-lane register also permits a direct point store.
+        if (unit_mapping_.logical_extent == 1)
+          return one;
         return EmitBind("uniform_broadcast",
             Call(VectorDType(load->dtype, lanes_), VmiOp("vbrc"), {one},
                  {{"size", Integer(lanes_)}}), pre);
