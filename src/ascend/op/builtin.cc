@@ -19,6 +19,10 @@ TVM_REGISTER_PASS_CONFIG_OPTION(kEnableAutoSchedule, Bool);
 // Emitted by tilelang.ascend.language.assume_conflict/assume_no_conflict and
 // consumed by src/ascend/transform/normalize_conflict_hints.cc, so it lives
 // with the rest of the Ascend op registrations.
+// Scalar expression accepted only by PTO SimdVF Parallel lowering.
+TIR_DEFINE_TL_BUILTIN(pto_div_ftz).set_num_inputs(2).set_attr<TCallEffectKind>(
+    "TCallEffectKind", Integer(CallEffectKind::kPure));
+
 TIR_DEFINE_TL_BUILTIN(conflict_hint)
     .set_num_inputs(-1)
     .set_attr<TCallEffectKind>("TCallEffectKind",

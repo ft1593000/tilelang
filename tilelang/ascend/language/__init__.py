@@ -140,3 +140,20 @@ __tilelang_dialect__ = "ascend"
 __all__ = tuple(dict.fromkeys((*_COMMON_ALL, *_ASCEND_API_ALL, *_DMA_ALL, *_MODE_ALL, *_SYNC_ALL)))
 
 del _ASCEND_API_ALL, _COMMON_ALL, _DMA_ALL, _MODE_ALL, _SYNC_ALL
+
+
+def div_ftz(x, y):
+    """Hardware f32 division for scalar expressions inside PTO SimdVF Parallel.
+
+    Flushes subnormals as the device instruction does. Use ordinary division
+    when the compiler's residual-corrected result is desired.
+    """
+    from tvm import tirx
+    from .frame import inside_simdvf
+
+    if not inside_simdvf():
+        raise RuntimeError("T.div_ftz is only supported inside PTO SimdVF Parallel")
+    return tirx.call_intrin("float32", tirx.op.Op.get("tl.pto_div_ftz"), x, y)
+
+
+__all__ += ("div_ftz",)

@@ -651,6 +651,28 @@ private:
                       statements);
     };
     Array<Stmt> body;
+    // Contiguous short rows can share one physical reduction. Each group
+    // produces one independent scalar, preserving the logical row boundary.
+    if (plan.logical_rank == 2 && plan.reduction_axis == 1 &&
+        plan.reduce_across_lanes && plan.clear && maximum &&
+        plan.accumulator_dtype == DataType::Float(32) && lanes == 64 &&
+        plan.reduction_extent == 32 && plan.output_extent % 2 == 0 &&
+        (plan.source->buffer->strides.empty() ||
+         analyzer_->CanProveEqual(
+             plan.source->buffer->strides[plan.source_prefix], 32))) {
+      body.push_back(Bind(full_mask, mask(i32(lanes))));
+      PrimExpr value = load(output * i32(2), i32(0), &body);
+      PrimExpr result = EmitBind(
+          "reduce_group",
+          Call(DataType::Float(32, 2), VmiOp("vcmax"), {value, full_mask},
+               {{"group", i32(2)}}), &body);
+      body.push_back(Evaluate(Call(DataType::Void(), VmiOp("vstore"),
+          {result, pointer(plan.destination,
+                           destination_indices(output * i32(2)), 2, 2),
+           i32(0)})));
+      return For(output, i32(0), i32(plan.output_extent / 2),
+                 ForKind::kSerial, SeqStmt::Flatten(body));
+    }
     if (plan.reduce_across_lanes) {
       PrimExpr first = load(output, i32(0), &body);
       first = seed(first, full_mask, &body);
@@ -1817,6 +1839,30 @@ private:
                         pre);
       }
       if (access.pattern == pto_analysis::AccessPattern::kIndexed) {
+        // A full 64-lane f32 read of two adjacent 32-lane groups is
+        // exactly a two-element load followed by a grouped broadcast.
+        // Prove the complete physical offset, including view/version axes.
+        if (lanes_ == 64 && unit_mapping_.tail_lanes == 0 &&
+            load->dtype == DataType::Float(32)) {
+          PrimExpr offset = pto_analysis::SubstituteVar(
+              access.original_offset, loop_var_.get(), unit_mapping_.index_expr);
+          offset = analyzer_->Simplify(BindChunkToQ(offset));
+          PrimExpr base = analyzer_->Simplify(SubstituteLaneZero(offset));
+          PrimExpr expected = base + floordiv(unit_mapping_.lane_var, Integer(32));
+          if (analyzer_->CanProveEqual(offset, expected)) {
+            Array<PrimExpr> starts = access.start_indices.Map(
+                [&](const PrimExpr &index) { return BindChunkToQ(index); });
+            PrimExpr ptr = Call(DataType::Handle(), tl::access_ptr(),
+                {ScalarBufferLoad(load->buffer, starts), Integer(2), Integer(1)});
+            PrimExpr pair = EmitBind("group_load",
+                Call(DataType::Float(32, 2), VmiOp("vload"), {ptr, Integer(0)},
+                     {{"size", Integer(2)}, {"group", Integer(2)},
+                      {"stride", Integer(1)}}), pre);
+            return EmitBind("group_broadcast",
+                Call(DataType::Float(32, 64), VmiOp("vbrc"), {pair},
+                     {{"size", Integer(64)}, {"group", Integer(2)}}), pre);
+          }
+        }
         IndexedOperands operands = LowerIndexed(access, pre);
         const bool byte_payload = load->dtype.bits() == 8;
         const DataType result_dtype =
@@ -1930,6 +1976,12 @@ private:
     }
     if (const auto *call = expr.as<CallNode>()) {
       Call value_call = GetRef<Call>(call);
+      if (call->op.same_as(Op::Get("tl.pto_div_ftz"))) {
+        PrimExpr lhs = ToVmiWidth(ConvertExpr(call->args[0], pre), lanes_, pre);
+        PrimExpr rhs = ToVmiWidth(ConvertExpr(call->args[1], pre), lanes_, pre);
+        return EmitBind("div_ftz", Call(lhs.dtype(), VmiOp("vdiv"),
+                                       {lhs, rhs, mask_var_}), pre);
+      }
       if (call->op.same_as(builtin::fma())) {
         Array<PrimExpr> args;
         for (const PrimExpr &arg : call->args)
@@ -2101,7 +2153,6 @@ private:
       return CombineNot(a, [](const PrimExpr &x) { return Not(x); }, pre);
     }
     if (const auto *sel = expr.as<SelectNode>()) {
-
       // Select has two lowerings. When the condition and both arms are
       // lane-uniform it stays a scalar Select (codegen emits pto.select), which
       // keeps scalar-only operations such as int8 multiply legal. Otherwise the

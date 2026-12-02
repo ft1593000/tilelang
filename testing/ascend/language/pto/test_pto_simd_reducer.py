@@ -133,9 +133,9 @@ def test_parallel_point_nonzero_uniform_offset(monkeypatch):
     from testing.ascend._ir import calls
 
     after = _capture_stages(result_consumer_kernel("point", "uint32", "max", offset=1), monkeypatch)["VectorizeParallelToPTO"]
-    (scatter,) = calls(after, "tl.vmi.vscatter")
-    assert scatter.args[0].dtype.lanes == 128
-    assert not calls(after, "tl.vmi.vstore")
+    (store,) = calls(after, "tl.vmi.vstore")
+    assert store.args[0].dtype.lanes == 1
+    assert not calls(after, "tl.vmi.vscatter")
 
 
 def reducer_2d_consumer(mode):

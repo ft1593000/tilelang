@@ -1255,7 +1255,8 @@ private:
         }
         if (const auto *call = e.as<CallNode>()) {
           Call value_call = GetRef<Call>(call);
-          if (call->op.same_as(builtin::fma())) {
+          if (call->op.same_as(builtin::fma()) ||
+              call->op.same_as(Op::Get("tl.pto_div_ftz"))) {
             for (const PrimExpr &arg : call->args) check(arg);
             return;
           }
@@ -2433,6 +2434,10 @@ private:
           } catch (const pto_analysis::PtoAnalysisError &error) {
             Fail("fill/clear", error.what());
           }
+        } else if (const auto *op = call->op.as<OpNode>();
+                   op && op->name == "tl.simd.mem_bar") {
+          if (call->args.size() != 1 || !call->args[0].as<StringImmNode>())
+            Fail("barrier", "mem_bar requires a constant memory kind");
         } else if (!reducers_.accumulators.empty() &&
                    !call->op.same_as(PtoFinalizeReducerOp::Get())) {
           CheckRegionInput(eval->value);

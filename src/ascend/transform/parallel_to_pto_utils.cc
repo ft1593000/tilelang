@@ -2835,7 +2835,8 @@ LaneUse AnalyzeLaneUseImpl(const PrimExpr &expr, LaneUseContext *ctx,
       }
       return use;
     }
-    if (call->op.same_as(builtin::fma())) {
+    if (call->op.same_as(builtin::fma()) ||
+        call->op.same_as(Op::Get("tl.pto_div_ftz"))) {
       CheckPtoValueCall(ref);
       LaneUse use = LaneUse::kUniform;
       for (const PrimExpr &arg : call->args) {
@@ -3060,6 +3061,14 @@ const char *GetPtoUnaryOp(const Call &call) {
 }
 
 bool CheckPtoValueCall(const Call &call) {
+  if (call->op.same_as(Op::Get("tl.pto_div_ftz"))) {
+    if (call->args.size() != 2 || !call->annotations.empty() ||
+        call->dtype != DataType::Float(32) ||
+        call->args[0].dtype() != call->dtype ||
+        call->args[1].dtype() != call->dtype)
+      throw PtoAnalysisError("tl.pto_div_ftz requires two float32 operands");
+    return true;
+  }
   if (call->op.same_as(builtin::fma())) {
     if (call->args.size() != 3 || !call->annotations.empty() ||
         call->dtype != DataType::Float(32))

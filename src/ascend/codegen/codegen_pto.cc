@@ -5248,6 +5248,18 @@ CodeGenTileLangPTO::PtoValueInfo CodeGenTileLangPTO::AnalyzePtoValueUncached_(
       if (IsVmiOpName(name)) {
         return {ClassifyVmiCallResult_(call, context), false};
       }
+      // Simplify may merge a lane-uniform branch assigning a private
+      // Parallel register into a lazy expression. Its selected payload
+      // retains the VMI kind when both arms have that same kind and dtype.
+      if (call->op.same_as(builtin::if_then_else()) &&
+          call->args.size() == 3 &&
+          ClassifyPtoValue_(call->args[0], context) == PtoValueKind::kScalar) {
+        auto lhs = AnalyzePtoValue_(call->args[1], context);
+        auto rhs = AnalyzePtoValue_(call->args[2], context);
+        if (lhs.kind == PtoValueKind::kVmiData && lhs.kind == rhs.kind &&
+            call->args[1].dtype() == call->args[2].dtype())
+          return {lhs.kind, false};
+      }
       if (call->op.same_as(tirx::builtin::reinterpret())) {
         ICHECK_EQ(call->args.size(), 1U)
             << "tirx.reinterpret expects 1 argument (value)";
