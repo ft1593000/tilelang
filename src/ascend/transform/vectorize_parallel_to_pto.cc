@@ -1602,8 +1602,10 @@ private:
     if (const auto *bind = body.as<BindNode>()) {
       Array<Stmt> pre;
       bool saved_promotion = promote_uniform_float_;
-      promote_uniform_float_ = bind->value.as<BufferLoadNode>() &&
-          pto_analysis::IsFloatFamily(bind->value.dtype()) && !address_vars_.count(bind->var);
+      const bool promote_load = bind->value.as<BufferLoadNode>() &&
+                                pto_analysis::IsFloatFamily(bind->value.dtype()) &&
+                                !address_vars_.count(bind->var);
+      promote_uniform_float_ = promote_load;
       PrimExpr value =
           address_vars_.count(bind->var) &&
                   pto_analysis::IsPtoIndexDType(bind->value.dtype()) &&
@@ -1611,9 +1613,9 @@ private:
               ? ConvertScalarExpr(bind->value)
               : ConvertExpr(bind->value, &pre);
       promote_uniform_float_ = saved_promotion;
-      if (bind->value.as<BufferLoadNode>() &&
-          pto_analysis::IsFloatFamily(bind->value.dtype()) &&
-          !address_vars_.count(bind->var))
+      if (promote_load &&
+          !(unit_mapping_.logical_extent == 1 &&
+            Info(value).kind == pto::ValueKind::kOneLaneVmi))
         value = ToVmiWidth(value, lanes_, &pre);
       // Pre-binds first, then the Bind itself.
       for (const auto &s : pre) {
@@ -1664,17 +1666,16 @@ private:
           store->buffer, store->indices, /*is_write=*/true, loop_var_,
           unit_mapping_, bind_env_);
       PrimExpr call;
+      const bool point_store = unit_mapping_.logical_extent == 1 &&
+                               Info(value).kind == pto::ValueKind::kOneLaneVmi;
       if (access.pattern == pto_analysis::AccessPattern::kContinuous ||
           (access.pattern == pto_analysis::AccessPattern::kLaneUniform &&
-           unit_mapping_.logical_extent == 1 &&
-           is_zero(access.original_offset))) {
+           (point_store || (unit_mapping_.logical_extent == 1 &&
+                            is_zero(access.original_offset))))) {
         Array<PrimExpr> starts = access.start_indices.Map(
             [&](const PrimExpr &index) { return BindChunkToQ(index); });
         // A single iteration can store an existing one-lane VMI value
         // directly, just like a region-level reducer result writeback.
-        const bool point_store =
-            unit_mapping_.logical_extent == 1 &&
-            Info(value).kind == pto::ValueKind::kOneLaneVmi;
         const int64_t extent = point_store ? 1 : lanes_;
         PrimExpr ptr = Call(DataType::Handle(), tl::access_ptr(),
                             {ScalarBufferLoad(store->buffer, starts),
@@ -2102,9 +2103,29 @@ private:
       // keeps scalar-only operations such as int8 multiply legal. Otherwise the
       // condition becomes a lane mask, scalar arms are broadcast, and it lowers
       // to one vsel.
-      PrimExpr cond = ConvertExpr(sel->condition, pre);
       PrimExpr tval = ConvertExpr(sel->true_value, pre);
       PrimExpr fval = ConvertExpr(sel->false_value, pre);
+      // A select of scalar or one-lane payloads can consume a one-lane
+      // predicate directly when this unit has just one logical iteration.
+      PrimExpr cond, lhs, rhs;
+      if (unit_mapping_.logical_extent == 1 && tval.dtype().lanes() == 1 &&
+          fval.dtype().lanes() == 1 &&
+          (Info(tval).IsVmi() || Info(fval).IsVmi())) {
+        auto *rel = pto::MatchRelational(sel->condition, &lhs, &rhs);
+        if (rel && !lhs.dtype().is_bool()) {
+          cond = ConvertCompare(lhs, rhs, rel->cmp, pre, true);
+          if (cond.dtype().lanes() == 1 && Info(cond).IsVmi()) {
+            tval = ToVmiWidth(tval, 1, pre);
+            fval = ToVmiWidth(fval, 1, pre);
+            return EmitBind("vsel",
+                            Call(tval.dtype(), VmiOp("vsel"), {cond, tval, fval}),
+                            pre);
+          }
+        }
+      }
+      if (!cond.defined()) {
+        cond = ConvertExpr(sel->condition, pre);
+      }
       if (IsScalarBool(cond) && Info(tval).kind == pto::ValueKind::kScalar &&
           Info(fval).kind == pto::ValueKind::kScalar) {
         // A vector consumer broadcasts this at the combination point.
@@ -2238,12 +2259,26 @@ private:
   // between them: two lane-uniform operands keep the scalar relation, and only
   // a lane-varying operand becomes vcmp/vcmps.
   PrimExpr ConvertCompare(const PrimExpr &lhs, const PrimExpr &rhs,
-                          const char *cmp, Array<Stmt> *pre) {
+                          const char *cmp, Array<Stmt> *pre,
+                          bool allow_point_mask = false) {
     bool saved_promotion = promote_uniform_float_;
     promote_uniform_float_ = true;
     PrimExpr a = ConvertExpr(lhs, pre);
     PrimExpr b = ConvertExpr(rhs, pre);
     promote_uniform_float_ = saved_promotion;
+    if (allow_point_mask && a.dtype().lanes() == 1 && b.dtype().lanes() == 1 &&
+        (Info(a).IsVmi() || Info(b).IsVmi())) {
+      PrimExpr mask = GetFullMask(1);
+      if (Info(a).IsVmi() && !Info(b).IsVmi())
+        return EmitBind("vcmps",
+                        Call(DataType::Bool(), VmiOp("vcmps"),
+                             {a, b, mask, StringImm(cmp)}),
+                        pre);
+      return EmitBind("vcmp",
+                      Call(DataType::Bool(), VmiOp("vcmp"),
+                           {ToVmiWidth(a, 1, pre), b, mask, StringImm(cmp)}),
+                      pre);
+    }
     // Comparisons participate in the unit mask. Expand a finalized one-lane
     // data register before choosing the scalar or vector comparison form.
     if (Info(a).IsVmi() && a.dtype().lanes() == 1)
