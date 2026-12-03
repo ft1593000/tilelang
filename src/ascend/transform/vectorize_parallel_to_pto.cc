@@ -653,24 +653,34 @@ private:
     Array<Stmt> body;
     // Contiguous short rows can share one physical reduction. Each group
     // produces one independent scalar, preserving the logical row boundary.
+    const Buffer &dst = plan.destination->buffer;
+    bool contiguous_output = dst->strides.empty()
+        ? plan.destination_output_axis + 1 == dst->shape.size() ||
+              analyzer_->CanProveEqual(dst->shape.back(), 1)
+        : analyzer_->CanProveEqual(dst->strides[plan.destination_output_axis], 1);
     if (plan.logical_rank == 2 && plan.reduction_axis == 1 &&
         plan.reduce_across_lanes && plan.clear && maximum &&
-        plan.accumulator_dtype == DataType::Float(32) && lanes == 64 &&
-        plan.reduction_extent == 32 && plan.output_extent % 2 == 0 &&
+        contiguous_output &&
+        plan.accumulator_dtype == DataType::Float(32) &&
+        plan.reduction_extent == 32 &&
+        plan.output_extent % (lanes / 32) == 0 &&
         (plan.source->buffer->strides.empty() ||
          analyzer_->CanProveEqual(
              plan.source->buffer->strides[plan.source_prefix], 32))) {
       body.push_back(Bind(full_mask, mask(i32(lanes))));
-      PrimExpr value = load(output * i32(2), i32(0), &body);
+      int64_t group_count = lanes / 32;
+      PrimExpr value = load(output * i32(group_count), i32(0), &body);
       PrimExpr result = EmitBind(
           "reduce_group",
-          Call(DataType::Float(32, 2), VmiOp("vcmax"), {value, full_mask},
-               {{"group", i32(2)}}), &body);
+          Call(DataType::Float(32, group_count), VmiOp("vcmax"),
+               {value, full_mask}, {{"group", i32(group_count)}}),
+          &body);
       body.push_back(Evaluate(Call(DataType::Void(), VmiOp("vstore"),
           {result, pointer(plan.destination,
-                           destination_indices(output * i32(2)), 2, 2),
+                           destination_indices(output * i32(group_count)),
+                           group_count, 2),
            i32(0)})));
-      return For(output, i32(0), i32(plan.output_extent / 2),
+      return For(output, i32(0), i32(plan.output_extent / group_count),
                  ForKind::kSerial, SeqStmt::Flatten(body));
     }
     if (plan.reduce_across_lanes) {
@@ -2025,6 +2035,23 @@ private:
       const char *unary = pto_analysis::GetPtoUnaryOp(value_call);
       ICHECK(unary) << "[VectorizeParallelToPTO] call without a VMI mapping: "
                     << call->op;
+      if (std::string_view(unary) == "vexp" &&
+          expr.dtype() == DataType::Float(32)) {
+        if (const auto *difference = call->args[0].as<SubNode>()) {
+          PrimExpr lhs = ConvertExpr(difference->a, pre);
+          PrimExpr rhs = ConvertExpr(difference->b, pre);
+          if (Info(lhs).IsVmi() || Info(rhs).IsVmi()) {
+            int64_t width = std::max(Info(lhs).logical_lanes,
+                                     Info(rhs).logical_lanes);
+            lhs = ToVmiWidth(lhs, width, pre);
+            rhs = ToVmiWidth(rhs, width, pre);
+            return EmitBind("vexpdif",
+                            Call(lhs.dtype(), VmiOp("vexpdif"),
+                                 {lhs, rhs, width == 1 ? GetFullMask(1) : mask_var_}),
+                            pre);
+          }
+        }
+      }
       bool saved_promotion = promote_uniform_float_;
       promote_uniform_float_ = true;
       PrimExpr a = ConvertExpr(call->args[0], pre);
@@ -2153,6 +2180,32 @@ private:
       return CombineNot(a, [](const PrimExpr &x) { return Not(x); }, pre);
     }
     if (const auto *sel = expr.as<SelectNode>()) {
+      // A compare/select of the same two integer vectors is an exact extrema
+      // operation. Keep narrow and scalar consumers on the normal select path.
+      if ((expr.dtype().is_int() || expr.dtype().is_uint()) &&
+          expr.dtype().bits() == 32) {
+        PrimExpr lhs, rhs;
+        if (const auto *rel = pto::MatchRelational(sel->condition, &lhs, &rhs)) {
+          std::string_view cmp = rel->cmp;
+          if (cmp == "lt" || cmp == "le" || cmp == "gt" || cmp == "ge") {
+            bool forward = StructuralEqual()(sel->true_value, lhs) &&
+                           StructuralEqual()(sel->false_value, rhs);
+            bool reverse = StructuralEqual()(sel->true_value, rhs) &&
+                           StructuralEqual()(sel->false_value, lhs);
+            if (forward || reverse) {
+              PrimExpr a = ConvertExpr(lhs, pre);
+              PrimExpr b = ConvertExpr(rhs, pre);
+              if (Info(a).IsVmi() && Info(b).IsVmi() &&
+                  Info(a).logical_lanes == lanes_ &&
+                  Info(b).logical_lanes == lanes_) {
+                bool minimum = (cmp == "lt" || cmp == "le") == forward;
+                const char *op = minimum ? "vmin" : "vmax";
+                return EmitBinary(a, b, op, op, pre);
+              }
+            }
+          }
+        }
+      }
       // Select has two lowerings. When the condition and both arms are
       // lane-uniform it stays a scalar Select (codegen emits pto.select), which
       // keeps scalar-only operations such as int8 multiply legal. Otherwise the
@@ -2501,6 +2554,17 @@ private:
                     << vmi_name;
     }
     int64_t width = std::max(lhs_info.logical_lanes, rhs_info.logical_lanes);
+    if ((vmi_name == "vadd" || vmi_name == "vmul") &&
+        a.dtype().element_of() == DataType::Float(32) && a_vec != b_vec) {
+      PrimExpr vector = a_vec ? a : b;
+      PrimExpr scalar = a_vec ? b : a;
+      return EmitBind(result_name,
+                      Call(vector.dtype(),
+                           VmiOp(vmi_name == "vadd" ? "vadds" : "vmuls"),
+                           {vector, scalar,
+                            width == 1 ? GetFullMask(1) : mask_var_}),
+                      pre);
+    }
     a = ToVmiWidth(a, width, pre);
     b = ToVmiWidth(b, width, pre);
     Map<String, ObjectRef> annotations;

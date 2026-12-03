@@ -1087,7 +1087,7 @@ def _varying_bind_then_unary_kernel(n, lanes):
 def test_varying_bind_unary_accepted():
     source = _lower(_varying_bind_then_unary_kernel(256, 128), target="pto").kernel_source
     assert "pto.vmi.vexp(" in source
-    assert "pto.vmi.vmul(" in source
+    assert "pto.vmi.vmuls(" in source
 
 
 def _chunk_uniform_float_kernel(n, lanes):
@@ -1112,5 +1112,5 @@ def _chunk_uniform_float_kernel(n, lanes):
 @pytest.mark.pto
 def test_chunk_uniform_float_vectorized():
     source = _lower(_chunk_uniform_float_kernel(256, 128), target="pto").kernel_source
-    assert "pto.vmi.vadd(" in source
+    assert "pto.vmi.vadds(" in source
     assert "pto.vmi.vbrc(" in source

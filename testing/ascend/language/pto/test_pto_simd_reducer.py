@@ -268,13 +268,14 @@ def test_integer_extrema_reducer_codegen(seed, dtype, op, monkeypatch):
     kernel = reducer_kernel(n=65, lanes=64, dtype=dtype, op=op, seed=seed)
     after = _capture_stages(kernel, monkeypatch)["VectorizeParallelToPTO"]
     binds = nodes(after, tvm.tirx.Bind)
-    (compare,) = calls(after, "tl.vmi.vcmp")
-    assert [str(arg.dtype) for arg in compare.args[:2]] == [f"{dtype}x64"] * 2
+    extrema = calls(after, "tl.vmi.v" + op)
+    (update,) = [call for call in extrema if call.dtype.lanes == 64]
+    assert [str(arg.dtype) for arg in update.args[:2]] == [f"{dtype}x64"] * 2
     (horizontal,) = calls(after, "tl.vmi.vc" + op)
     assert str(horizontal.args[0].dtype) == f"{dtype}x64"
     assert int(horizontal.annotations["group"]) == 1
     result = next(bind.var for bind in binds if bind.value.same_as(horizontal))
-    combines = calls(after, "tl.vmi.v" + op)
+    combines = [call for call in extrema if call.dtype.lanes == 1]
     if seed:
         (combine,) = combines
         assert combine.args[0].same_as(result)
